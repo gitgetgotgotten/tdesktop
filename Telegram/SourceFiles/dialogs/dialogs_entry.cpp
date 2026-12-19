@@ -7,6 +7,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #include "dialogs/dialogs_entry.h"
 
+#include <algorithm>
+
 #include "base/options.h"
 #include "base/unixtime.h"
 #include "core/application.h"
@@ -35,11 +37,24 @@ namespace {
 
 auto DialogsPosToTopShift = 0;
 
-uint64 DialogPosFromDate(TimeId date) {
+[[maybe_unused]] uint64 DialogPosFromDate(TimeId date) {
 	if (!date) {
 		return 0;
 	}
 	return (uint64(date) << 32) | (++DialogsPosToTopShift);
+}
+
+// Custom: sort key = [unread bucket: 10 bits][date: 32 bits][counter: 22 bits].
+// The unread bucket is capped at 1000, so keys always stay below the
+// pinned / fixed-on-top ranges (which start at 0xFFFFFFFF00000000).
+uint64 DialogPosFromUnreadAndDate(int unread, TimeId date) {
+	if (!date) {
+		return 0;
+	}
+	constexpr auto kMaxUnreadBucket = 1000;
+	const auto bucket = uint64(std::clamp(unread, 0, kMaxUnreadBucket));
+	const auto counter = uint64(++DialogsPosToTopShift) & 0x3FFFFFULL;
+	return (bucket << 54) | (uint64(uint32(date)) << 22) | counter;
 }
 
 uint64 FixedOnTopDialogPos(int index) {
@@ -50,7 +65,7 @@ uint64 PinnedDialogPos(int pinnedIndex) {
 	return 0xFFFFFFFF000000FFULL - pinnedIndex;
 }
 
-uint64 UnreadOnTopDialogPos(uint64 sortKeyByDate) {
+[[maybe_unused]] uint64 UnreadOnTopDialogPos(uint64 sortKeyByDate) {
 	return sortKeyByDate | 0x8000000000000000ULL;
 }
 
@@ -218,11 +233,9 @@ void Entry::updateChatListSortPosition() {
 		updateChatListEntry();
 		return;
 	}
-	const auto sortKeyByDate = DialogPosFromDate(adjustedChatListTimeId());
-	_sortKeyByDate = (owner().dialogsUnreadOnTop()
-		&& hasUnreadUnmutedForSort())
-		? UnreadOnTopDialogPos(sortKeyByDate)
-		: sortKeyByDate;
+	_sortKeyByDate = DialogPosFromUnreadAndDate(
+		unreadCountForSort(),
+		adjustedChatListTimeId());
 	const auto fixedIndex = fixedOnTopIndex();
 	_sortKeyInChatList = fixedIndex
 		? FixedOnTopDialogPos(fixedIndex)
@@ -249,6 +262,16 @@ int Entry::lookupPinnedIndex(FilterId filterId) const {
 uint64 Entry::computeSortPosition(FilterId filterId) const {
 	const auto index = lookupPinnedIndex(filterId);
 	return index ? PinnedDialogPos(index) : _sortKeyByDate;
+}
+
+int Entry::unreadCountForSort() const {
+	// Custom: counts all unread (muted included).
+	// To ignore muted chats, subtract state.messagesMuted / state.marksMuted.
+	const auto state = chatListUnreadState();
+	return std::max(state.messages, 0)
+		+ std::max(state.marks, 0)
+		+ std::max(state.reactions, 0)
+		+ std::max(state.mentions, 0);
 }
 
 bool Entry::hasUnreadUnmutedForSort() const {
@@ -323,9 +346,7 @@ void Entry::notifyUnreadStateChange(const UnreadState &wasState) {
 			sublist,
 			Data::SublistUpdate::Flag::UnreadView);
 	}
-	if (owner().dialogsUnreadOnTop()) {
-		updateChatListSortPosition();
-	}
+	updateChatListSortPosition();
 	updateChatListEntryPostponed();
 }
 
