@@ -1,8 +1,10 @@
 name: Build custom Telegram (Windows x64 Release)
 
-# Manual trigger only: Actions tab -> "Build custom Telegram" -> Run workflow.
+# Runs on every push to the unread-sort branch, and can also be started manually.
 on:
   workflow_dispatch:
+  push:
+    branches: [unread-sort]
 
 jobs:
   windows:
@@ -90,25 +92,62 @@ jobs:
 
       # No "skip-release": we need Release libraries for a Release build.
       - name: Libraries.
+        timeout-minutes: 300
         run: |
           set CARGO_INCREMENTAL=0
+          set SKIP_DUMPSYMS=1
           %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat silent
 
       - name: Free up some disk space.
+        if: always()
         shell: bash
         run: bash "$TBUILD/$REPO_NAME/Telegram/build/libraries_prune.sh" "$LibrariesPath" tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
 
       - name: ThirdParty cache (save).
+        if: always()
         uses: actions/cache/save@v6
         with:
           path: ${{ env.TBUILD }}\ThirdParty
           key: ${{ runner.OS }}-x64-third-party-${{ env.CACHE_KEY }}
 
       - name: Libraries cache (save).
+        if: always()
         uses: actions/cache/save@v6
         with:
           path: ${{ env.LibrariesPath }}
           key: ${{ runner.OS }}-x64-release-libs-${{ env.CACHE_KEY }}
+
+      # The PCH needs lots of virtual memory: grow the pagefile and stop Defender scanning the build.
+      - name: Configure pagefile.
+        continue-on-error: true
+        uses: al-cheb/configure-pagefile-action@v1.4
+        with:
+          minimum-size: 32GB
+          maximum-size: 64GB
+          disk-root: "D:"
+
+      - name: Disable Defender real-time scanning.
+        continue-on-error: true
+        shell: pwsh
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+
+      - name: Memory and disk diagnostics (before build).
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name,@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          Get-CimInstance Win32_PageFileUsage | Format-Table Name,AllocatedBaseSize,PeakUsage
+          $os = Get-CimInstance Win32_OperatingSystem
+          "RAM total MB: " + [math]::Round($os.TotalVisibleMemorySize/1KB)
+          "RAM free MB: " + [math]::Round($os.FreePhysicalMemory/1KB)
+          "Commit limit MB: " + [math]::Round($os.TotalVirtualMemorySize/1KB) + ", free: " + [math]::Round($os.FreeVirtualMemory/1KB)
+
+      # options_win.cmake hardcodes /MP (all cores), which makes CL_MPCount useless.
+      # Limit it to 2 parallel compiler processes so the PCH fits in memory.
+      - name: Limit compiler parallelism.
+        shell: bash
+        run: |
+          sed -i 's|^\([[:space:]]*\)/MP\([[:space:]]\)|\1/MP2\2|' "$TBUILD/$REPO_NAME/cmake/options_win.cmake"
+          grep -n "/MP" "$TBUILD/$REPO_NAME/cmake/options_win.cmake"
 
       - name: Telegram Desktop build.
         env:
@@ -117,6 +156,13 @@ jobs:
           API_ID: ${{ secrets.TDESKTOP_API_ID || '611335' }}
           API_HASH: ${{ secrets.TDESKTOP_API_HASH || 'd524b414d21f4d37f08684c1df41ac9c' }}
         run: |
+          rem Put the big build output on the D: drive (C: is nearly full after the libraries).
+          if exist D:\ (
+            mkdir D:\tdout
+            mklink /j %TBUILD%\%REPO_NAME%\out D:\tdout
+          )
+          powershell -Command "Get-PSDrive -PSProvider FileSystem | Format-Table Name,@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}"
+
           cd %TBUILD%\%REPO_NAME%\Telegram
 
           call configure.bat x64 ^
@@ -127,7 +173,15 @@ jobs:
           -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
           -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
 
-          cmake --build ..\out --config Release --parallel
+          rem Limit parallelism: heavy template-heavy files run out of compiler heap on 16 GB RAM when too many compilers run at once.
+          cmake --build ..\out --config Release -- /m:1 /p:CL_MPCount=2
+
+      - name: Memory and disk diagnostics (after build).
+        if: always()
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name,@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          Get-CimInstance Win32_PageFileUsage | Format-Table Name,AllocatedBaseSize,PeakUsage
 
       - name: Move artifact.
         run: |
